@@ -1,0 +1,59 @@
+{
+  "bindings": [
+    {
+      "control": "xaxis",
+      "action": "steering",
+      "angle": 900,
+      "ffb": {
+        "forceCoef": 300,
+        "frequency": 0,
+        "lowspeedCoef": true,
+        "smoothing": 150,
+        "smoothingHF": 150,
+        "updateType": 0
+      },
+      "isForceEnabled": true,
+      "isForceInverted": true
+    },
+    {"control": "zaxis", "action": "accelerate"},
+    {"control": "rzaxis", "action": "brake"},
+    {"control": "slider", "action": "clutch"},
+
+    {"control": "button0", "action": "parkingbrake"},
+    {"control": "button0", "action": "menu_item_select"},
+    {"control": "button1", "action": "horn"},
+    {"control": "button1", "action": "menu_item_back"},
+    {"control": "button2", "action": "toggle_headlights"},
+    {"control": "button3", "action": "toggleShifterMode"},
+    {"control": "button4", "action": "shiftUp"},
+    {"control": "button5", "action": "shiftDown"},
+    {"control": "button6", "action": "toggleBigMap"},
+    {"control": "button7", "action": "switch_camera_next"},
+    {"control": "button8", "action": "recover_vehicle"},
+    {"control": "button9", "action": "center_camera"},
+    {"control": "button10", "action": "pause"},
+
+    {"control": "button11", "action": "gearR"},
+    {"control": "button12", "action": "gear1"},
+    {"control": "button13", "action": "gear2"},
+    {"control": "button14", "action": "gear3"},
+    {"control": "button15", "action": "gear4"},
+    {"control": "button16", "action": "gear5"},
+    {"control": "button17", "action": "gear6"},
+
+    {"control": "upov", "action": "menu_item_up"},
+    {"control": "upov", "action": "rotate_camera_up"},
+    {"control": "dpov", "action": "menu_item_down"},
+    {"control": "dpov", "action": "rotate_camera_down"},
+    {"control": "lpov", "action": "menu_item_left"},
+    {"control": "lpov", "action": "rotate_camera_left"},
+    {"control": "rpov", "action": "menu_item_right"},
+    {"control": "rpov", "action": "rotate_camera_right"}
+  ],
+  "devicetype": "wheel",
+  "guid": "{C262046D-0000-0000-0000-504944564944}",
+  "name": "Logitech G920 Driving Force Racing Wheel",
+  "vendorName": "Logitech",
+  "version": 1,
+  "vidpid": "C262046D"
+}

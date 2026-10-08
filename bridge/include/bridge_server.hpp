@@ -1,15 +1,16 @@
 #pragma once
 
-#include "ffb_bridge_protocol.hpp"
-#include "wheel.hpp"
 #include "device.hpp"
+#include "ffb_bridge_protocol.hpp"
+#include "g920_input.hpp"
+#include "wheel.hpp"
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 
 class BridgeServer {
 public:
@@ -17,58 +18,57 @@ public:
         bool listening = false;
         bool client_connected = false;
         bool wheel_connected = false;
-        std::uint16_t port = g923bridge::kDefaultPort;
+        bool input_connected = false;
+        std::uint16_t port = cross920::kDefaultPort;
         std::string client_name;
         std::string wheel_name;
+        std::string last_error;
         std::uint64_t packets_received = 0;
+        std::uint8_t effect_slots = 0;
+        std::uint8_t protocol_major = 0;
+        std::uint8_t protocol_minor = 0;
+        std::uint8_t feature_index = 0;
+        std::uint8_t feature_version = 0;
+        std::uint16_t aperture_degrees = 0;
+        std::uint8_t gain_percent = 50;
+        G920InputState input{};
     };
 
-    explicit BridgeServer(std::uint16_t port = g923bridge::kDefaultPort);
+    explicit BridgeServer(std::uint16_t port = cross920::kDefaultPort, bool enable_hardware = true);
     ~BridgeServer();
 
     bool start();
     void stop();
-
     bool reconnect_wheel();
-    Status status() const;
+    bool safe_test();
+    bool set_gain_percent(std::uint8_t percent);
+    bool set_aperture(std::uint16_t degrees);
+    void emergency_stop();
+    Status status();
 
 private:
-    enum class WheelConnectResult {
-        connected,
-        unavailable,
-        busy,
-    };
-
-    WheelConnectResult ensure_wheel_connected();
-    bool complete_wheel_connect_cycle(bool force_reconnect);
-    void begin_wheel_operation_locked(const std::string& status_text);
-    void finish_wheel_operation_locked(std::vector<std::unique_ptr<WheelController>> wheels,
-                                       const std::string& status_text);
+    bool connect_wheel(bool force_reconnect);
     void disconnect_wheel_locked();
     void stop_wheel_forces_locked();
-
+    void refresh_input_locked();
     void server_loop();
     void run_client_session(int client_fd);
-
-    bool handle_message(int client_fd, const g923bridge::MessageHeader& header);
-    bool send_hello_ack(int client_fd);
-    bool apply_wheel_state_locked(const g923bridge::WheelStatePayload& payload);
-    bool apply_led_pattern_locked(std::uint8_t pattern);
+    bool handle_message(int client_fd, const cross920::MessageHeader& header, bool& authenticated);
+    bool send_hello_ack(int client_fd, bool accepted);
+    bool send_input_state(int client_fd, std::uint32_t sequence);
+    bool apply_wheel_state_locked(const cross920::WheelStatePayload& payload);
 
     std::uint16_t port_;
+    bool enable_hardware_;
     mutable std::mutex mutex_;
-    std::atomic<bool> stop_requested_;
+    std::atomic<bool> stop_requested_{false};
     std::thread server_thread_;
-
-    int listen_fd_;
+    int listen_fd_ = -1;
     DeviceManager device_manager_;
-    std::vector<std::unique_ptr<WheelController>> wheels_;
-    bool wheel_operation_in_progress_ = false;
-    bool last_constant_force_active_ = false;
-    bool have_last_constant_level_ = false;
-    int last_constant_level_ = 0;
-    bool have_last_wheel_state_ = false;
-    g923bridge::WheelStatePayload last_wheel_state_{};
-
-    Status status_;
+    std::unique_ptr<WheelController> wheel_;
+    std::unique_ptr<G920InputReader> input_reader_;
+    bool connecting_ = false;
+    bool have_last_state_ = false;
+    cross920::WheelStatePayload last_state_{};
+    Status status_{};
 };

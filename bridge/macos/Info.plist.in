@@ -7,13 +7,13 @@
     <key>CFBundleExecutable</key>
     <string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
     <key>CFBundleIdentifier</key>
-    <string>uk.ivonunes.g923mac</string>
+    <string>org.cross920.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>G923Mac</string>
+    <string>Cross920</string>
     <key>CFBundleIconFile</key>
-    <string>G923Mac.icns</string>
+    <string>Cross920.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

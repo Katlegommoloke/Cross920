@@ -2,6 +2,7 @@
 #include "constants.hpp"
 #include "utilities.hpp"
 #include <algorithm>
+#include <array>
 #include <IOKit/hid/IOHIDKeys.h>
 
 DeviceManager::DeviceManager() : hid_manager_(nullptr) {
@@ -25,12 +26,12 @@ bool DeviceManager::initialize_hid_manager() {
         kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     
     if (matching_dict) {
-        int vendor_id = static_cast<int>(G923_VENDOR_ID);
+        int vendor_id = static_cast<int>(G920_VENDOR_ID);
         CFNumberRef vendor_id_ref = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vendor_id);
         CFDictionarySetValue(matching_dict, CFSTR(kIOHIDVendorIDKey), vendor_id_ref);
         CFRelease(vendor_id_ref);
         
-        int product_id = static_cast<int>(G923_PRODUCT_ID);
+        int product_id = static_cast<int>(G920_PRODUCT_ID);
         CFNumberRef product_id_ref = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &product_id);
         CFDictionarySetValue(matching_dict, CFSTR(kIOHIDProductIDKey), product_id_ref);
         CFRelease(product_id_ref);
@@ -104,9 +105,12 @@ std::vector<HidDevice> DeviceManager::list_all_devices() {
         
         device_id_t vendor_id = get_device_property_number(device, CFSTR(kIOHIDVendorIDKey));
         device_id_t product_id = get_device_property_number(device, CFSTR(kIOHIDProductIDKey));
+        device_id_t usage_page = get_device_property_number(device, CFSTR(kIOHIDPrimaryUsagePageKey));
+        device_id_t usage = get_device_property_number(device, CFSTR(kIOHIDPrimaryUsageKey));
         device_id_t device_id = (product_id << 16) | vendor_id;
+        const bool has_hidpp = has_hidpp_long_report_collection(device);
         
-        devices.emplace_back(vendor_id, product_id, device_id, device);
+        devices.emplace_back(vendor_id, product_id, device_id, usage_page, usage, has_hidpp, device);
     }
     
     CFRelease(device_array);
@@ -114,6 +118,23 @@ std::vector<HidDevice> DeviceManager::list_all_devices() {
     
     Logger::info("Found " + std::to_string(devices.size()) + " HID devices");
     return devices;
+}
+
+HidDevice DeviceManager::find_hidpp_device() {
+    const auto devices = list_all_devices();
+    const auto match = std::find_if(devices.begin(), devices.end(), [](const HidDevice& device) {
+        return device.is_hidpp_long_collection();
+    });
+    return match == devices.end() ? HidDevice{} : *match;
+}
+
+HidDevice DeviceManager::find_input_device() {
+    const auto devices = list_all_devices();
+    const auto match = std::find_if(devices.begin(), devices.end(), [](const HidDevice& device) {
+        return device.is_g920() && device.usage_page == 0x01 &&
+               (device.usage == 0x04 || device.usage == 0x05 || device.usage == 0x08);
+    });
+    return match == devices.end() ? HidDevice{} : *match;
 }
 
 std::vector<HidDevice> DeviceManager::find_known_wheels() {
@@ -142,6 +163,20 @@ device_id_t DeviceManager::get_device_property_number(hid_device_t* device, CFSt
     return 0;
 }
 
+bool DeviceManager::has_hidpp_long_report_collection(hid_device_t* device) {
+    CFTypeRef value = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDReportDescriptorKey));
+    if (!value || CFGetTypeID(value) != CFDataGetTypeID()) return false;
+
+    const auto descriptor = static_cast<CFDataRef>(value);
+    const auto* bytes = CFDataGetBytePtr(descriptor);
+    const auto length = static_cast<std::size_t>(CFDataGetLength(descriptor));
+    // Usage Page 0xFF43, Usage 0x0602. On macOS the G920 nests this HID++
+    // application collection below its top-level joystick collection.
+    constexpr std::array<std::uint8_t, 6> marker{0x06, 0x43, 0xFF, 0x0A, 0x02, 0x06};
+    return length >= marker.size() &&
+           std::search(bytes, bytes + length, marker.begin(), marker.end()) != bytes + length;
+}
+
 CFStringRef DeviceManager::get_device_property_string(hid_device_t* device, CFStringRef property) {
     CFTypeRef data = IOHIDDeviceGetProperty(device, property);
     if (data && CFGetTypeID(data) == CFStringGetTypeID()) {
@@ -152,88 +187,4 @@ CFStringRef DeviceManager::get_device_property_string(hid_device_t* device, CFSt
 
 void DeviceManager::copy_devices_to_array(const void* value, void* context) {
     CFArrayAppendValue(static_cast<CFMutableArrayRef>(context), value);
-}
-
-HidDeviceInterface::HidDeviceInterface(const HidDevice& device) 
-    : device_(device), is_open_(false) {
-}
-
-HidDeviceInterface::~HidDeviceInterface() {
-    if (is_open_) {
-        close();
-    }
-}
-
-bool HidDeviceInterface::open() {
-    if (is_open_) {
-        return true;
-    }
-    
-    if (!validate_device()) {
-        return false;
-    }
-    
-    IOReturn result = IOHIDDeviceOpen(device_.hid_device, kIOHIDOptionsTypeNone);
-
-    if (ErrorHandler::check_io_result("IOHIDDeviceOpen", result)) {
-        is_open_ = true;
-        Logger::debug("Opened device " + utils::format_device_id(device_.device_id));
-        return true;
-    }
-    
-    return false;
-}
-
-bool HidDeviceInterface::close() {
-    if (!is_open_) {
-        return true;
-    }
-    
-    Logger::debug("Closing device " + utils::format_device_id(device_.device_id));
-    
-    // Ensure all pending operations are completed
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
-    
-    IOReturn result = IOHIDDeviceClose(device_.hid_device, 0);
-    bool success = ErrorHandler::check_io_result("IOHIDDeviceClose", result);
-    
-    if (success) {
-        is_open_ = false;
-        Logger::debug("Closed device " + utils::format_device_id(device_.device_id));
-    } else {
-        Logger::error("Failed to close device " + utils::format_device_id(device_.device_id));
-    }
-    
-    return success;
-}
-
-bool HidDeviceInterface::send_command(const Command& command) {
-    if (!is_open_) {
-        Logger::error("Cannot send command: device not open");
-        return false;
-    }
-    
-    IOReturn result = IOHIDDeviceSetReport(
-        device_.hid_device,
-        kIOHIDReportTypeOutput,
-        time(nullptr),
-        command.raw(),
-        command.size()
-    );
-    
-    return ErrorHandler::check_io_result("IOHIDDeviceSetReport", result);
-}
-
-bool HidDeviceInterface::validate_device() const {
-    if (!device_.is_valid()) {
-        Logger::error("Invalid device: null HID device pointer");
-        return false;
-    }
-    
-    if (!utils::is_valid_device_id(device_.device_id)) {
-        Logger::error("Invalid device: zero device ID");
-        return false;
-    }
-    
-    return true;
 }

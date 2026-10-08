@@ -1,5 +1,6 @@
 #include "bridge_client.hpp"
 #include "ffb_bridge_protocol.hpp"
+#include "synthetic_format.hpp"
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -32,9 +33,17 @@ using DllRegisterServerFn = HRESULT(WINAPI*)();
 using DllUnregisterServerFn = HRESULT(WINAPI*)();
 
 constexpr int kMaxEffects = 64;
+constexpr DWORD kMaxDataObjects = 256;
 constexpr DWORD kSyntheticDrivingType = DI8DEVTYPE_DRIVING | (DI8DEVTYPEDRIVING_THREEPEDALS << 8);
-constexpr ULONGLONG kPeriodicUpdateIntervalUs = 4000ULL;
+constexpr ULONGLONG kPeriodicUpdateIntervalUs = 10000ULL;
+constexpr ULONGLONG kHeartbeatIntervalUs = 100000ULL;
 constexpr double kTwoPi = 6.28318530717958647692;
+
+// Stable IDs used only when Wine/SDL does not expose the physical G920.
+const GUID kSyntheticInstanceGuid =
+    {0x89c92001, 0x7f1b, 0x4e75, {0x9c, 0x18, 0x46, 0x0d, 0xc2, 0x62, 0x92, 0x00}};
+const GUID kSyntheticProductGuid =
+    {0xc262046d, 0x0000, 0x0000, {0x00, 0x00, 0x50, 0x49, 0x44, 0x56, 0x49, 0x44}};
 
 HMODULE g_real_dinput8 = nullptr;
 HMODULE g_this_module = nullptr;
@@ -155,26 +164,23 @@ void append_proxy_log(const char* message) {
         module_path[0] = '\0';
     }
 
-    std::strncat(module_path, "g923mac_proxy.log", MAX_PATH - std::strlen(module_path) - 1);
+    std::strncat(module_path, "cross920_proxy.log", MAX_PATH - std::strlen(module_path) - 1);
 
-    const DWORD attrs = GetFileAttributesA(module_path);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        HANDLE file = CreateFileA(
-            module_path,
-            FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
+    HANDLE file = CreateFileA(
+        module_path,
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
 
-        if (file != INVALID_HANDLE_VALUE) {
-            char line[1024] = {0};
-            std::snprintf(line, sizeof(line), "%s\r\n", message);
-            DWORD written = 0;
-            WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
-            CloseHandle(file);
-        }
+    if (file != INVALID_HANDLE_VALUE) {
+        char line[1024] = {0};
+        std::snprintf(line, sizeof(line), "%s\r\n", message);
+        DWORD written = 0;
+        WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+        CloseHandle(file);
     }
 
     OutputDebugStringA(message);
@@ -208,8 +214,11 @@ void announce_bridge_connection() {
         return;
     }
 
-    const bool connected = g_bridge_client.send_hello("G923FFBProxy", GetCurrentProcessId());
+    const bool connected = g_bridge_client.send_hello("G920FFBProxy", GetCurrentProcessId());
     append_proxy_logf("bridge hello %s", connected ? "succeeded" : "failed");
+    if (!connected) {
+        InterlockedExchange(&g_bridge_announced, 0);
+    }
 }
 
 bool ensure_real_dinput_loaded() {
@@ -337,6 +346,20 @@ struct EnumObjectContext {
 struct EnumDeviceContext {
     LPDIENUMDEVICESCALLBACKW callback;
     LPVOID ref;
+    bool saw_g920;
+};
+
+struct EnumObjectContextA {
+    LPDIENUMDEVICEOBJECTSCALLBACKA callback;
+    LPVOID ref;
+    bool actuator_only;
+    bool actuator_emitted;
+};
+
+struct EnumDeviceContextA {
+    LPDIENUMDEVICESCALLBACKA callback;
+    LPVOID ref;
+    bool saw_g920;
 };
 
 struct SupportedEffectDefinition {
@@ -380,9 +403,41 @@ BOOL CALLBACK enum_devices_wrapper(LPCDIDEVICEINSTANCEW instance, LPVOID ref) {
     if (patched.dwSize >= sizeof(DIDEVICEINSTANCEW) && is_game_controller_type(patched.dwDevType)) {
         patched.guidFFDriver = CLSID_DirectInputDevice8;
         patched.dwDevType = kSyntheticDrivingType;
+        if (wcsstr(patched.tszProductName, L"G920") ||
+            wcsstr(patched.tszInstanceName, L"G920") ||
+            is_guid_equal(patched.guidProduct, kSyntheticProductGuid)) {
+            context->saw_g920 = true;
+        }
         append_proxy_log("EnumDevices injected guidFFDriver");
     }
 
+    return context->callback(&patched, context->ref);
+}
+
+BOOL CALLBACK enum_objects_wrapper_a(LPCDIDEVICEOBJECTINSTANCEA instance, LPVOID ref) {
+    auto* context = static_cast<EnumObjectContextA*>(ref);
+    if (!context || !context->callback || !instance) return DIENUM_STOP;
+    DIDEVICEOBJECTINSTANCEA patched = *instance;
+    if ((patched.dwType & DIDFT_AXIS) && !context->actuator_emitted) {
+        patched.dwFlags |= DIDOI_FFACTUATOR;
+        patched.dwFFMaxForce = DI_FFNOMINALMAX;
+        patched.dwFFForceResolution = 1024;
+        context->actuator_emitted = true;
+    }
+    if (context->actuator_only && !(patched.dwFlags & DIDOI_FFACTUATOR)) return DIENUM_CONTINUE;
+    return context->callback(&patched, context->ref);
+}
+
+BOOL CALLBACK enum_devices_wrapper_a(LPCDIDEVICEINSTANCEA instance, LPVOID ref) {
+    auto* context = static_cast<EnumDeviceContextA*>(ref);
+    if (!context || !context->callback || !instance) return DIENUM_STOP;
+    DIDEVICEINSTANCEA patched = *instance;
+    if (patched.dwSize >= sizeof(patched) && is_game_controller_type(patched.dwDevType)) {
+        patched.guidFFDriver = CLSID_DirectInputDevice8;
+        patched.dwDevType = kSyntheticDrivingType;
+        if (std::strstr(patched.tszProductName, "G920") || std::strstr(patched.tszInstanceName, "G920") ||
+            is_guid_equal(patched.guidProduct, kSyntheticProductGuid)) context->saw_g920 = true;
+    }
     return context->callback(&patched, context->ref);
 }
 
@@ -484,7 +539,7 @@ public:
     bool has_time_varying_force() const;
     void refresh_runtime(ULONGLONG now);
     void force_stop_runtime();
-    void apply(g923bridge::WheelStatePayload& payload, DWORD device_gain, ULONGLONG now) const;
+    void apply(cross920::WheelStatePayload& payload, DWORD device_gain, ULONGLONG now) const;
 
 private:
     void update_from_effect(LPCDIEFFECT effect, DWORD flags);
@@ -508,6 +563,7 @@ private:
     bool envelope_enabled_;
     DIENVELOPE envelope_;
     ULONGLONG start_time_us_;
+    ULONGLONG last_parameter_log_us_;
     DWORD condition_count_;
     DICONDITION conditions_[2];
     DICONSTANTFORCE constant_force_;
@@ -517,7 +573,7 @@ private:
 
 class DeviceProxy final : public IDirectInputDevice8W {
 public:
-    explicit DeviceProxy(IDirectInputDevice8W* inner);
+    explicit DeviceProxy(IDirectInputDevice8W* inner, bool synthetic = false, bool ansi_view = false);
     ~DeviceProxy() = default;
 
     ULONG STDMETHODCALLTYPE AddRef() override;
@@ -557,20 +613,42 @@ public:
     void remove_effect(EffectProxy* effect);
     void rebuild_and_send();
     bool has_active_time_varying_effect() const;
+    int axis_for_property(LPCDIPROPHEADER header) const;
+    LONG axis_value(unsigned axis, LONG value) const;
 
 private:
     volatile LONG ref_count_;
     IDirectInputDevice8W* inner_;
+    bool synthetic_;
+    bool ansi_view_;
+    bool acquired_;
+    HANDLE event_handle_;
     EffectProxy* effects_[kMaxEffects];
     int effect_count_;
     DWORD ff_gain_;
     DWORD autocenter_mode_;
     DWORD ff_state_;
     bool advertises_force_feedback_;
+    bool input_snapshot_logged_;
+    bool buffered_input_logged_;
+    DWORD data_size_;
+    DWORD data_object_count_;
+    LONG axis_min_[4];
+    LONG axis_max_[4];
+    DIOBJECTDATAFORMAT data_objects_[kMaxDataObjects];
+    DWORD neutral_pov_offsets_[kMaxDataObjects];
+    DWORD neutral_pov_count_;
+    cross920::InputStatePayload buffered_input_state_;
+    bool have_buffered_input_state_;
+    DIDEVICEOBJECTDATA pending_input_events_[kMaxDataObjects];
+    DWORD pending_input_event_count_;
+    DWORD pending_input_event_index_;
+    DWORD input_event_sequence_;
     bool last_sent_has_state_;
     bool have_last_payload_;
     ULONGLONG last_periodic_rebuild_us_;
-    g923bridge::WheelStatePayload last_payload_;
+    ULONGLONG last_heartbeat_us_;
+    cross920::WheelStatePayload last_payload_;
 };
 
 class DirectInputProxy final : public IDirectInput8W {
@@ -615,6 +693,13 @@ public:
             return E_POINTER;
         }
 
+        if (is_guid_equal(guid, kSyntheticInstanceGuid) || is_guid_equal(guid, kSyntheticProductGuid)) {
+            if (outer) return CLASS_E_NOAGGREGATION;
+            *out = new DeviceProxy(nullptr, true);
+            append_proxy_log("CreateDevice returning synthetic G920");
+            return DI_OK;
+        }
+
         append_proxy_log("DirectInputProxy::CreateDevice called");
         IDirectInputDevice8W* device = nullptr;
         const HRESULT result = inner_->CreateDevice(guid, &device, outer);
@@ -640,10 +725,30 @@ public:
         EnumDeviceContext context{};
         context.callback = callback;
         context.ref = ref;
-        return inner_->EnumDevices(type, enum_devices_wrapper, &context, flags);
+        const HRESULT result = inner_->EnumDevices(type, enum_devices_wrapper, &context, flags);
+        if (FAILED(result)) return result;
+
+        const DWORD base_type = GET_DIDEVICE_TYPE(type);
+        const bool wants_controller = type == DI8DEVCLASS_ALL || type == DI8DEVCLASS_GAMECTRL ||
+                                      base_type == DI8DEVTYPE_JOYSTICK || base_type == DI8DEVTYPE_DRIVING;
+        if (wants_controller && !context.saw_g920) {
+            DIDEVICEINSTANCEW synthetic{};
+            synthetic.dwSize = sizeof(synthetic);
+            synthetic.guidInstance = kSyntheticInstanceGuid;
+            synthetic.guidProduct = kSyntheticProductGuid;
+            synthetic.guidFFDriver = CLSID_DirectInputDevice8;
+            synthetic.dwDevType = kSyntheticDrivingType;
+            lstrcpynW(synthetic.tszInstanceName, L"Cross920 Virtual G920", MAX_PATH);
+            lstrcpynW(synthetic.tszProductName, L"Logitech G920 Driving Force Racing Wheel", MAX_PATH);
+            append_proxy_log("EnumDevices injecting synthetic G920 fallback");
+            callback(&synthetic, ref);
+        }
+        return result;
     }
 
-    HRESULT STDMETHODCALLTYPE GetDeviceStatus(REFGUID guid) override { return inner_->GetDeviceStatus(guid); }
+    HRESULT STDMETHODCALLTYPE GetDeviceStatus(REFGUID guid) override {
+        return is_guid_equal(guid, kSyntheticInstanceGuid) ? DI_OK : inner_->GetDeviceStatus(guid);
+    }
     HRESULT STDMETHODCALLTYPE RunControlPanel(HWND window, DWORD flags) override { return inner_->RunControlPanel(window, flags); }
     HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE instance, DWORD version) override { return inner_->Initialize(instance, version); }
     HRESULT STDMETHODCALLTYPE FindDevice(REFGUID guid, LPCWSTR name, LPGUID out) override { return inner_->FindDevice(guid, name, out); }
@@ -661,10 +766,82 @@ private:
     IDirectInput8W* inner_;
 };
 
+class DirectInputProxyA final : public IDirectInput8A {
+public:
+    explicit DirectInputProxyA(IDirectInput8A* inner) : ref_count_(1), inner_(inner) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { inner_->AddRef(); return InterlockedIncrement(&ref_count_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        inner_->Release();
+        const ULONG remaining = InterlockedDecrement(&ref_count_);
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID* out) override {
+        if (!out) return E_POINTER;
+        if (is_guid_equal(riid, IID_IUnknown) || is_guid_equal(riid, IID_IDirectInput8A) ||
+            is_guid_equal(riid, IID_IDirectInput7A) || is_guid_equal(riid, IID_IDirectInput2A)) {
+            *out = static_cast<IDirectInput8A*>(this); AddRef(); return DI_OK;
+        }
+        return inner_->QueryInterface(riid, out);
+    }
+    HRESULT STDMETHODCALLTYPE CreateDevice(REFGUID guid, LPDIRECTINPUTDEVICE8A* out, LPUNKNOWN outer) override {
+        if (!out) return E_POINTER;
+        if (is_guid_equal(guid, kSyntheticInstanceGuid) || is_guid_equal(guid, kSyntheticProductGuid)) {
+            if (outer) return CLASS_E_NOAGGREGATION;
+            *out = reinterpret_cast<IDirectInputDevice8A*>(new DeviceProxy(nullptr, true, true));
+            return DI_OK;
+        }
+        IDirectInputDevice8A* device = nullptr;
+        const HRESULT result = inner_->CreateDevice(guid, &device, outer);
+        if (FAILED(result) || !device) return result;
+        *out = reinterpret_cast<IDirectInputDevice8A*>(
+            new DeviceProxy(reinterpret_cast<IDirectInputDevice8W*>(device), false, true));
+        return result;
+    }
+    HRESULT STDMETHODCALLTYPE EnumDevices(DWORD type, LPDIENUMDEVICESCALLBACKA callback, LPVOID ref, DWORD flags) override {
+        if (!callback) return DIERR_INVALIDPARAM;
+        EnumDeviceContextA context{callback, ref, false};
+        const HRESULT result = inner_->EnumDevices(type, enum_devices_wrapper_a, &context, flags);
+        if (FAILED(result)) return result;
+        const DWORD base_type = GET_DIDEVICE_TYPE(type);
+        const bool wants_controller = type == DI8DEVCLASS_ALL || type == DI8DEVCLASS_GAMECTRL ||
+                                      base_type == DI8DEVTYPE_JOYSTICK || base_type == DI8DEVTYPE_DRIVING;
+        if (wants_controller && !context.saw_g920) {
+            DIDEVICEINSTANCEA synthetic{};
+            synthetic.dwSize = sizeof(synthetic);
+            synthetic.guidInstance = kSyntheticInstanceGuid;
+            synthetic.guidProduct = kSyntheticProductGuid;
+            synthetic.guidFFDriver = CLSID_DirectInputDevice8;
+            synthetic.dwDevType = kSyntheticDrivingType;
+            lstrcpynA(synthetic.tszInstanceName, "Cross920 Virtual G920", MAX_PATH);
+            lstrcpynA(synthetic.tszProductName, "Logitech G920 Driving Force Racing Wheel", MAX_PATH);
+            callback(&synthetic, ref);
+        }
+        return result;
+    }
+    HRESULT STDMETHODCALLTYPE GetDeviceStatus(REFGUID guid) override {
+        return is_guid_equal(guid, kSyntheticInstanceGuid) ? DI_OK : inner_->GetDeviceStatus(guid);
+    }
+    HRESULT STDMETHODCALLTYPE RunControlPanel(HWND window, DWORD flags) override { return inner_->RunControlPanel(window, flags); }
+    HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE instance, DWORD version) override { return inner_->Initialize(instance, version); }
+    HRESULT STDMETHODCALLTYPE FindDevice(REFGUID guid, LPCSTR name, LPGUID out) override { return inner_->FindDevice(guid, name, out); }
+    HRESULT STDMETHODCALLTYPE EnumDevicesBySemantics(
+        LPCSTR user, LPDIACTIONFORMATA format, LPDIENUMDEVICESBYSEMANTICSCBA callback, LPVOID ref, DWORD flags) override {
+        return inner_->EnumDevicesBySemantics(user, format, callback, ref, flags);
+    }
+    HRESULT STDMETHODCALLTYPE ConfigureDevices(
+        LPDICONFIGUREDEVICESCALLBACK callback, LPDICONFIGUREDEVICESPARAMSA params, DWORD flags, LPVOID ref) override {
+        return inner_->ConfigureDevices(callback, params, flags, ref);
+    }
+private:
+    volatile LONG ref_count_;
+    IDirectInput8A* inner_;
+};
+
 EffectProxy::EffectProxy(IDirectInputEffect* inner, REFGUID guid, DeviceProxy* owner)
     : ref_count_(1), inner_(inner), owner_(owner), guid_(guid), started_(false), iterations_(1),
       effect_gain_(DI_FFNOMINALMAX), duration_(INFINITE), start_delay_(0), direction_flags_(DIEFF_POLAR),
-      direction_{0, 0}, envelope_enabled_(false), envelope_{}, start_time_us_(0), condition_count_(0),
+      direction_{0, 0}, envelope_enabled_(false), envelope_{}, start_time_us_(0), last_parameter_log_us_(0), condition_count_(0),
       conditions_{}, constant_force_{}, periodic_force_{}, ramp_force_{} {
     periodic_force_.dwMagnitude = DI_FFNOMINALMAX;
     periodic_force_.dwPeriod = 100000;
@@ -727,12 +904,14 @@ HRESULT STDMETHODCALLTYPE EffectProxy::GetParameters(LPDIEFFECT effect, DWORD fl
 HRESULT STDMETHODCALLTYPE EffectProxy::SetParameters(LPCDIEFFECT effect, DWORD flags) {
     const HRESULT result = inner_ ? inner_->SetParameters(effect, flags) : DI_OK;
     if (SUCCEEDED(result) && effect) {
-        append_proxy_logf(
-            "EffectProxy::SetParameters effect=%s flags=0x%08lx axes=%lu type_bytes=%lu",
-            effect_guid_name(guid_),
-            static_cast<unsigned long>(flags),
-            static_cast<unsigned long>(effect->cAxes),
-            static_cast<unsigned long>(effect->cbTypeSpecificParams));
+        if (now_us() - last_parameter_log_us_ >= 1000000) {
+            append_proxy_logf(
+                "EffectProxy::SetParameters effect=%s flags=0x%08lx axes=%lu type_bytes=%lu",
+                effect_guid_name(guid_),
+                static_cast<unsigned long>(flags),
+                static_cast<unsigned long>(effect->cAxes),
+                static_cast<unsigned long>(effect->cbTypeSpecificParams));
+        }
         update_from_effect(effect, flags);
         if ((flags & DIEP_START) != 0) {
             started_ = true;
@@ -877,6 +1056,11 @@ void EffectProxy::update_from_effect(LPCDIEFFECT effect, DWORD flags) {
         }
     }
 
+    // Effect updates can arrive hundreds of times per second. Keep disk I/O
+    // off that hot path, especially on external/exFAT game libraries.
+    const ULONGLONG log_time = now_us();
+    if (log_time - last_parameter_log_us_ < 1000000) return;
+    last_parameter_log_us_ = log_time;
     if (is_guid_equal(guid_, GUID_ConstantForce)) {
         append_proxy_logf("EffectProxy::ConstantForce magnitude=%ld",
                           static_cast<long>(constant_force_.lMagnitude));
@@ -1030,7 +1214,7 @@ LONG EffectProxy::compute_force(ULONGLONG now, DWORD device_gain) const {
     return apply_combined_gain(directed_force, effect_gain_, device_gain);
 }
 
-void EffectProxy::apply(g923bridge::WheelStatePayload& payload, DWORD device_gain, ULONGLONG now) const {
+void EffectProxy::apply(cross920::WheelStatePayload& payload, DWORD device_gain, ULONGLONG now) const {
     if (!is_temporally_active(now)) {
         return;
     }
@@ -1080,20 +1264,26 @@ void EffectProxy::apply(g923bridge::WheelStatePayload& payload, DWORD device_gai
     }
 }
 
-DeviceProxy::DeviceProxy(IDirectInputDevice8W* inner)
-    : ref_count_(1), inner_(inner), effects_{}, effect_count_(0), ff_gain_(DI_FFNOMINALMAX),
+DeviceProxy::DeviceProxy(IDirectInputDevice8W* inner, bool synthetic, bool ansi_view)
+    : ref_count_(1), inner_(inner), synthetic_(synthetic), ansi_view_(ansi_view), acquired_(false), event_handle_(nullptr),
+      effects_{}, effect_count_(0), ff_gain_(DI_FFNOMINALMAX),
       autocenter_mode_(DIPROPAUTOCENTER_ON), ff_state_(DIGFFS_EMPTY | DIGFFS_STOPPED | DIGFFS_ACTUATORSON | DIGFFS_POWERON),
-      advertises_force_feedback_(true), last_sent_has_state_(false), have_last_payload_(false),
-      last_periodic_rebuild_us_(0), last_payload_{} {
+      advertises_force_feedback_(true), input_snapshot_logged_(false), buffered_input_logged_(false),
+      data_size_(0), data_object_count_(0),
+      axis_min_{0, 0, 0, 0}, axis_max_{65535, 65535, 65535, 65535},
+      data_objects_{}, neutral_pov_offsets_{}, neutral_pov_count_(0), buffered_input_state_{}, have_buffered_input_state_(false),
+      pending_input_events_{}, pending_input_event_count_(0), pending_input_event_index_(0),
+      input_event_sequence_(0), last_sent_has_state_(false), have_last_payload_(false),
+      last_periodic_rebuild_us_(0), last_heartbeat_us_(0), last_payload_{} {
 }
 
 ULONG STDMETHODCALLTYPE DeviceProxy::AddRef() {
-    inner_->AddRef();
+    if (inner_) inner_->AddRef();
     return static_cast<ULONG>(InterlockedIncrement(&ref_count_));
 }
 
 ULONG STDMETHODCALLTYPE DeviceProxy::Release() {
-    inner_->Release();
+    if (inner_) inner_->Release();
     const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&ref_count_));
     if (remaining == 0) {
         delete this;
@@ -1110,13 +1300,21 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::QueryInterface(REFIID riid, LPVOID* out) 
         is_guid_equal(riid, IID_IDirectInputDevice8W) ||
         is_guid_equal(riid, IID_IDirectInputDevice7W) ||
         is_guid_equal(riid, IID_IDirectInputDevice2W) ||
-        is_guid_equal(riid, IID_IDirectInputDeviceW)) {
+        is_guid_equal(riid, IID_IDirectInputDeviceW) ||
+        (ansi_view_ && (is_guid_equal(riid, IID_IDirectInputDevice8A) ||
+                       is_guid_equal(riid, IID_IDirectInputDevice7A) ||
+                       is_guid_equal(riid, IID_IDirectInputDevice2A) ||
+                       is_guid_equal(riid, IID_IDirectInputDeviceA)))) {
         append_proxy_log("DeviceProxy::QueryInterface returning wrapped W device");
         *out = static_cast<IDirectInputDevice8W*>(this);
         AddRef();
         return DI_OK;
     }
 
+    if (!inner_) {
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
     return inner_->QueryInterface(riid, out);
 }
 
@@ -1125,9 +1323,20 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::GetCapabilities(LPDIDEVCAPS caps) {
         return E_POINTER;
     }
 
-    const HRESULT result = inner_->GetCapabilities(caps);
-    if (FAILED(result)) {
-        return result;
+    HRESULT result = DI_OK;
+    if (synthetic_) {
+        if (caps->dwSize != sizeof(DIDEVCAPS) && caps->dwSize != sizeof(DIDEVCAPS_DX3)) return DIERR_INVALIDPARAM;
+        const DWORD requested_size = caps->dwSize;
+        std::memset(caps, 0, requested_size);
+        caps->dwSize = requested_size;
+        caps->dwDevType = kSyntheticDrivingType;
+        caps->dwAxes = 4;
+        caps->dwButtons = 32;
+        caps->dwPOVs = 1;
+        caps->dwFlags = DIDC_ATTACHED | DIDC_EMULATED;
+    } else {
+        result = inner_->GetCapabilities(caps);
+        if (FAILED(result)) return result;
     }
 
     advertises_force_feedback_ = is_game_controller_type(caps->dwDevType) || caps->dwAxes > 0;
@@ -1155,6 +1364,84 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::EnumObjects(LPDIENUMDEVICEOBJECTSCALLBACK
         return DIERR_INVALIDPARAM;
     }
 
+    if (synthetic_) {
+        if (ansi_view_) {
+            auto callback_a = reinterpret_cast<LPDIENUMDEVICEOBJECTSCALLBACKA>(callback);
+            struct DefinitionA { const GUID* guid; DWORD type; DWORD offset; const char* name; DWORD flags; };
+            static const DefinitionA definitions_a[] = {
+                {&GUID_XAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(0), DIJOFS_X, "Steering", DIDOI_FFACTUATOR},
+                {&GUID_ZAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(1), DIJOFS_Z, "Accelerator", 0},
+                {&GUID_RzAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(2), DIJOFS_RZ, "Brake", 0},
+                {&GUID_Slider, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(3), DIJOFS_SLIDER(0), "Clutch", 0},
+                {&GUID_POV, DIDFT_POV | DIDFT_MAKEINSTANCE(0), DIJOFS_POV(0), "D-pad", 0},
+            };
+            for (const auto& definition : definitions_a) {
+                if ((flags & DIDFT_GETTYPE(definition.type)) == 0 && flags != DIDFT_ALL &&
+                    !(flags & DIDFT_FFACTUATOR && definition.flags & DIDOI_FFACTUATOR)) continue;
+                DIDEVICEOBJECTINSTANCEA object{}; object.dwSize = sizeof(object); object.guidType = *definition.guid;
+                object.dwOfs = definition.offset; object.dwType = definition.type; object.dwFlags = definition.flags;
+                object.dwFFMaxForce = definition.flags ? DI_FFNOMINALMAX : 0;
+                object.dwFFForceResolution = definition.flags ? 1024 : 0;
+                lstrcpynA(object.tszName, definition.name, MAX_PATH);
+                if (callback_a(&object, ref) == DIENUM_STOP) return DI_OK;
+            }
+            if (flags == DIDFT_ALL || (flags & DIDFT_BUTTON)) {
+                for (DWORD index = 0; index < 32; ++index) {
+                    DIDEVICEOBJECTINSTANCEA object{}; object.dwSize = sizeof(object); object.guidType = GUID_Button;
+                    object.dwOfs = DIJOFS_BUTTON(index); object.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(index);
+                    wsprintfA(object.tszName, "Button %lu", static_cast<unsigned long>(index + 1));
+                    if (callback_a(&object, ref) == DIENUM_STOP) break;
+                }
+            }
+            return DI_OK;
+        }
+        struct Definition { const GUID* guid; DWORD type; DWORD offset; const wchar_t* name; DWORD flags; };
+        static const Definition definitions[] = {
+            {&GUID_XAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(0), DIJOFS_X, L"Steering", DIDOI_FFACTUATOR},
+            {&GUID_ZAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(1), DIJOFS_Z, L"Accelerator", 0},
+            {&GUID_RzAxis, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(2), DIJOFS_RZ, L"Brake", 0},
+            {&GUID_Slider, DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(3), DIJOFS_SLIDER(0), L"Clutch", 0},
+            {&GUID_POV, DIDFT_POV | DIDFT_MAKEINSTANCE(0), DIJOFS_POV(0), L"D-pad", 0},
+        };
+        for (const auto& definition : definitions) {
+            if ((flags & DIDFT_GETTYPE(definition.type)) == 0 && flags != DIDFT_ALL &&
+                !(flags & DIDFT_FFACTUATOR && definition.flags & DIDOI_FFACTUATOR)) continue;
+            DIDEVICEOBJECTINSTANCEW object{};
+            object.dwSize = sizeof(object);
+            object.guidType = *definition.guid;
+            object.dwOfs = definition.offset;
+            object.dwType = definition.type;
+            object.dwFlags = definition.flags;
+            object.dwFFMaxForce = definition.flags ? DI_FFNOMINALMAX : 0;
+            object.dwFFForceResolution = definition.flags ? 1024 : 0;
+            lstrcpynW(object.tszName, definition.name, MAX_PATH);
+            if (callback(&object, ref) == DIENUM_STOP) return DI_OK;
+        }
+        if (flags == DIDFT_ALL || (flags & DIDFT_BUTTON)) {
+            for (DWORD index = 0; index < 32; ++index) {
+                DIDEVICEOBJECTINSTANCEW object{};
+                object.dwSize = sizeof(object);
+                object.guidType = GUID_Button;
+                object.dwOfs = DIJOFS_BUTTON(index);
+                object.dwType = DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(index);
+                wsprintfW(object.tszName, L"Button %lu", static_cast<unsigned long>(index + 1));
+                if (callback(&object, ref) == DIENUM_STOP) break;
+            }
+        }
+        return DI_OK;
+    }
+
+    if (ansi_view_) {
+        EnumObjectContextA context{};
+        context.callback = reinterpret_cast<LPDIENUMDEVICEOBJECTSCALLBACKA>(callback);
+        context.ref = ref;
+        context.actuator_only = (flags & DIDFT_FFACTUATOR) != 0;
+        DWORD inner_flags = flags;
+        if (context.actuator_only) { inner_flags &= ~DIDFT_FFACTUATOR; inner_flags |= DIDFT_AXIS; }
+        return inner_->EnumObjects(reinterpret_cast<LPDIENUMDEVICEOBJECTSCALLBACKW>(enum_objects_wrapper_a),
+                                   &context, inner_flags);
+    }
+
     EnumObjectContext context{};
     context.callback = callback;
     context.ref = ref;
@@ -1174,6 +1461,34 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::EnumObjects(LPDIENUMDEVICEOBJECTSCALLBACK
     }
 
     return context.actuator_only && !context.actuator_emitted ? DI_OK : result;
+}
+
+int DeviceProxy::axis_for_property(LPCDIPROPHEADER header) const {
+    if (header->dwHow == DIPH_BYID && (DIDFT_GETTYPE(header->dwObj) & DIDFT_AXIS)) {
+        const auto axis = DIDFT_GETINSTANCE(header->dwObj);
+        return axis < 4 ? static_cast<int>(axis) : -1;
+    }
+    if (header->dwHow == DIPH_BYOFFSET) {
+        for (DWORD index = 0; index < data_object_count_; ++index) {
+            const auto& object = data_objects_[index];
+            if (object.dwOfs != header->dwObj || !(DIDFT_GETTYPE(object.dwType) & DIDFT_AXIS)) continue;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_XAxis)) return 0;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_ZAxis)) return 1;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_RzAxis)) return 2;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_Slider)) return 3;
+        }
+        if (header->dwObj == DIJOFS_X) return 0;
+        if (header->dwObj == DIJOFS_Z) return 1;
+        if (header->dwObj == DIJOFS_RZ) return 2;
+        if (header->dwObj == DIJOFS_SLIDER(0)) return 3;
+    }
+    return -1;
+}
+
+LONG DeviceProxy::axis_value(unsigned axis, LONG value) const {
+    return static_cast<LONG>(axis_min_[axis] +
+        (static_cast<std::int64_t>(value) *
+         (static_cast<std::int64_t>(axis_max_[axis]) - axis_min_[axis])) / 65535);
 }
 
 HRESULT STDMETHODCALLTYPE DeviceProxy::GetProperty(REFGUID prop, LPDIPROPHEADER header) {
@@ -1199,12 +1514,45 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::GetProperty(REFGUID prop, LPDIPROPHEADER 
         return DI_OK;
     }
 
+    if (synthetic_) {
+        if (is_property_key(prop, 24) || is_property_key(prop, 15) ||
+            is_property_key(prop, 1) || is_property_key(prop, 2)) {
+            if (header->dwSize < sizeof(DIPROPDWORD)) return DIERR_INVALIDPARAM;
+            auto* value = reinterpret_cast<LPDIPROPDWORD>(header);
+            value->dwData = is_property_key(prop, 24) ? 0xc262046d :
+                            is_property_key(prop, 1) ? 64 : 0;
+            return DI_OK;
+        }
+        if (is_property_key(prop, 4) && header->dwSize >= sizeof(DIPROPRANGE)) {
+            auto* range = reinterpret_cast<LPDIPROPRANGE>(header);
+            const int axis = header->dwHow == DIPH_DEVICE ? 0 : axis_for_property(header);
+            if (axis < 0) return DIERR_OBJECTNOTFOUND;
+            range->lMin = axis_min_[axis];
+            range->lMax = axis_max_[axis];
+            return DI_OK;
+        }
+        return DIERR_UNSUPPORTED;
+    }
     return inner_->GetProperty(prop, header);
 }
 
 HRESULT STDMETHODCALLTYPE DeviceProxy::SetProperty(REFGUID prop, LPCDIPROPHEADER header) {
     if (!header) {
         return E_POINTER;
+    }
+    if (synthetic_ && is_property_key(prop, 4)) {
+        if (header->dwSize < sizeof(DIPROPRANGE)) return DIERR_INVALIDPARAM;
+        const auto* range = reinterpret_cast<const DIPROPRANGE*>(header);
+        if (range->lMin >= range->lMax) return DIERR_INVALIDPARAM;
+        const int axis = axis_for_property(header);
+        if (header->dwHow != DIPH_DEVICE && axis < 0) return DIERR_OBJECTNOTFOUND;
+        for (int index = 0; index < 4; ++index) {
+            if (header->dwHow == DIPH_DEVICE || index == axis) {
+                axis_min_[index] = range->lMin; axis_max_[index] = range->lMax;
+            }
+        }
+        have_buffered_input_state_ = false;
+        return DI_OK;
     }
 
     if (is_property_key(prop, 7)) {
@@ -1225,25 +1573,294 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::SetProperty(REFGUID prop, LPCDIPROPHEADER
         return DI_OK;
     }
 
-    return inner_->SetProperty(prop, header);
+    return synthetic_ ? DI_OK : inner_->SetProperty(prop, header);
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::Acquire() { return inner_->Acquire(); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::Acquire() {
+    have_buffered_input_state_ = false;
+    pending_input_event_count_ = 0;
+    pending_input_event_index_ = 0;
+    acquired_ = true;
+    return synthetic_ ? DI_OK : inner_->Acquire();
+}
 HRESULT STDMETHODCALLTYPE DeviceProxy::Unacquire() {
     g_bridge_client.send_stop_all();
     ff_state_ |= DIGFFS_STOPPED | DIGFFS_EMPTY;
     have_last_payload_ = false;
     last_sent_has_state_ = false;
-    last_payload_ = g923bridge::WheelStatePayload{};
-    return inner_->Unacquire();
+    last_payload_ = cross920::WheelStatePayload{};
+    have_buffered_input_state_ = false;
+    pending_input_event_count_ = 0;
+    pending_input_event_index_ = 0;
+    acquired_ = false;
+    return synthetic_ ? DI_OK : inner_->Unacquire();
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::GetDeviceState(DWORD size, LPVOID data) { return inner_->GetDeviceState(size, data); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::GetDeviceState(DWORD size, LPVOID data) {
+    if (!synthetic_) {
+        const HRESULT result = inner_->GetDeviceState(size, data);
+        const ULONGLONG now = now_us();
+        if (now - last_heartbeat_us_ >= kHeartbeatIntervalUs) {
+            g_bridge_client.send_heartbeat();
+            last_heartbeat_us_ = now;
+        }
+        return result;
+    }
+    if (!data || size == 0) return DIERR_INVALIDPARAM;
+    if (!acquired_) return DIERR_NOTACQUIRED;
+    cross920::InputStatePayload source{};
+    if (!g_bridge_client.request_input_state(source) || !source.connected) return DIERR_INPUTLOST;
+    if (data_object_count_ == 0) {
+        DIJOYSTATE2 state{};
+        state.lX = axis_value(0, source.steering);
+        state.lZ = axis_value(1, source.accelerator);
+        state.lRz = axis_value(2, source.brake);
+        state.rglSlider[0] = axis_value(3, source.clutch);
+        state.rgdwPOV[0] = source.pov < 0 ? 0xFFFFFFFFu : static_cast<DWORD>(source.pov);
+        state.rgdwPOV[1] = state.rgdwPOV[2] = state.rgdwPOV[3] = 0xFFFFFFFFu;
+        for (DWORD index = 0; index < 32; ++index) {
+            state.rgbButtons[index] = (source.buttons & (1u << index)) ? 0x80 : 0;
+        }
+        const DWORD copy_size = size < sizeof(state) ? size : sizeof(state);
+        std::memcpy(data, &state, copy_size);
+    } else {
+        std::memset(data, 0, size);
+        auto write_long = [data, size](DWORD offset, LONG value) {
+            if (offset <= size && sizeof(value) <= size - offset) {
+                std::memcpy(static_cast<std::uint8_t*>(data) + offset, &value, sizeof(value));
+            }
+        };
+        auto write_dword = [data, size](DWORD offset, DWORD value) {
+            if (offset <= size && sizeof(value) <= size - offset) {
+                std::memcpy(static_cast<std::uint8_t*>(data) + offset, &value, sizeof(value));
+            }
+        };
+        for (DWORD index = 0; index < neutral_pov_count_; ++index)
+            write_dword(neutral_pov_offsets_[index], 0xFFFFFFFFu);
+        for (DWORD index = 0; index < data_object_count_; ++index) {
+            const auto& object = data_objects_[index];
+            const DWORD type = DIDFT_GETTYPE(object.dwType);
+            const DWORD instance = DIDFT_GETINSTANCE(object.dwType);
+            if ((type & DIDFT_BUTTON) != 0) {
+                if (object.dwOfs < size && instance < 32) {
+                    static_cast<std::uint8_t*>(data)[object.dwOfs] =
+                        (source.buttons & (1u << instance)) ? 0x80 : 0;
+                }
+                continue;
+            }
+            if ((type & DIDFT_POV) != 0) {
+                write_dword(object.dwOfs, instance == 0 && source.pov >= 0 ?
+                    static_cast<DWORD>(source.pov) : 0xFFFFFFFFu);
+                continue;
+            }
+            if ((type & DIDFT_AXIS) == 0) continue;
+            LONG value = 32767;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_XAxis)) value = axis_value(0, source.steering);
+            else if (object.pguid && is_guid_equal(*object.pguid, GUID_ZAxis)) value = axis_value(1, source.accelerator);
+            else if (object.pguid && is_guid_equal(*object.pguid, GUID_RzAxis)) value = axis_value(2, source.brake);
+            else if (object.pguid && is_guid_equal(*object.pguid, GUID_Slider)) value = axis_value(3, source.clutch);
+            else if (instance == 0) value = axis_value(0, source.steering);
+            else if (instance == 1) value = axis_value(1, source.accelerator);
+            else if (instance == 2) value = axis_value(2, source.brake);
+            else if (instance == 3) value = axis_value(3, source.clutch);
+            write_long(object.dwOfs, value);
+        }
+    }
+    if (!input_snapshot_logged_) {
+        append_proxy_logf("Synthetic input snapshot succeeded: steer=%u gas=%u brake=%u clutch=%u buttons=0x%08lx pov=%ld",
+                          static_cast<unsigned>(source.steering),
+                          static_cast<unsigned>(source.accelerator),
+                          static_cast<unsigned>(source.brake),
+                          static_cast<unsigned>(source.clutch),
+                          static_cast<unsigned long>(source.buttons),
+                          static_cast<long>(source.pov));
+        input_snapshot_logged_ = true;
+    }
+    if (event_handle_) SetEvent(event_handle_);
+    return DI_OK;
+}
 HRESULT STDMETHODCALLTYPE DeviceProxy::GetDeviceData(DWORD size, LPDIDEVICEOBJECTDATA data, LPDWORD inout, DWORD flags) {
-    return inner_->GetDeviceData(size, data, inout, flags);
+    if (!synthetic_) return inner_->GetDeviceData(size, data, inout, flags);
+    if (!inout) return DIERR_INVALIDPARAM;
+    if (!acquired_) {
+        *inout = 0;
+        return DIERR_NOTACQUIRED;
+    }
+    constexpr DWORD kMinimumObjectDataSize = sizeof(DWORD) * 4;
+    if (size < kMinimumObjectDataSize) {
+        *inout = 0;
+        return DIERR_INVALIDPARAM;
+    }
+
+    if (pending_input_event_index_ >= pending_input_event_count_) {
+        pending_input_event_count_ = 0;
+        pending_input_event_index_ = 0;
+        cross920::InputStatePayload source{};
+        if (!g_bridge_client.request_input_state(source) || !source.connected) {
+            *inout = 0;
+            return DIERR_INPUTLOST;
+        }
+
+        const auto object_value = [this](const cross920::InputStatePayload& input,
+                                     const DIOBJECTDATAFORMAT& object) -> DWORD {
+            const DWORD type = DIDFT_GETTYPE(object.dwType);
+            const DWORD instance = DIDFT_GETINSTANCE(object.dwType);
+            if ((type & DIDFT_BUTTON) != 0) {
+                return instance < 32 && (input.buttons & (1u << instance)) ? 0x80u : 0u;
+            }
+            if ((type & DIDFT_POV) != 0) {
+                return instance == 0 && input.pov >= 0 ? static_cast<DWORD>(input.pov) : 0xFFFFFFFFu;
+            }
+            if ((type & DIDFT_AXIS) == 0) return 0;
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_XAxis)) return axis_value(0, input.steering);
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_ZAxis)) return axis_value(1, input.accelerator);
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_RzAxis)) return axis_value(2, input.brake);
+            if (object.pguid && is_guid_equal(*object.pguid, GUID_Slider)) return axis_value(3, input.clutch);
+            if (instance == 0) return axis_value(0, input.steering);
+            if (instance == 1) return axis_value(1, input.accelerator);
+            if (instance == 2) return axis_value(2, input.brake);
+            if (instance == 3) return axis_value(3, input.clutch);
+            return 32767u;
+        };
+
+        const DWORD timestamp = GetTickCount();
+        for (DWORD index = 0; index < data_object_count_; ++index) {
+            const auto& object = data_objects_[index];
+            const DWORD type = DIDFT_GETTYPE(object.dwType);
+            if ((type & (DIDFT_AXIS | DIDFT_BUTTON | DIDFT_POV)) == 0) continue;
+            const DWORD value = object_value(source, object);
+            if (have_buffered_input_state_ && value == object_value(buffered_input_state_, object)) continue;
+
+            auto& event = pending_input_events_[pending_input_event_count_++];
+            event = DIDEVICEOBJECTDATA{};
+            event.dwOfs = object.dwOfs;
+            event.dwData = value;
+            event.dwTimeStamp = timestamp;
+            event.dwSequence = ++input_event_sequence_;
+            event.uAppData = static_cast<ULONG_PTR>(-1);
+        }
+        buffered_input_state_ = source;
+        have_buffered_input_state_ = true;
+
+        if (!buffered_input_logged_) {
+            append_proxy_logf("Synthetic buffered input succeeded: steer=%u gas=%u brake=%u clutch=%u buttons=0x%08lx pov=%ld events=%lu",
+                              static_cast<unsigned>(source.steering),
+                              static_cast<unsigned>(source.accelerator),
+                              static_cast<unsigned>(source.brake),
+                              static_cast<unsigned>(source.clutch),
+                              static_cast<unsigned long>(source.buttons),
+                              static_cast<long>(source.pov),
+                              static_cast<unsigned long>(pending_input_event_count_));
+            buffered_input_logged_ = true;
+        }
+        if (pending_input_event_count_ != 0 && event_handle_) SetEvent(event_handle_);
+    }
+
+    const DWORD available = pending_input_event_count_ - pending_input_event_index_;
+    if (!data) {
+        *inout = available;
+        return DI_OK;
+    }
+
+    const DWORD capacity = *inout;
+    const DWORD write_count = capacity < available ? capacity : available;
+    auto* destination = reinterpret_cast<std::uint8_t*>(data);
+    for (DWORD index = 0; index < write_count; ++index) {
+        const auto& event = pending_input_events_[pending_input_event_index_ + index];
+        std::memset(destination + index * size, 0, size);
+        const DWORD copy_size = size < sizeof(event) ? size : sizeof(event);
+        std::memcpy(destination + index * size, &event, copy_size);
+    }
+    *inout = write_count;
+    if ((flags & DIGDD_PEEK) == 0) {
+        pending_input_event_index_ += write_count;
+        if (pending_input_event_index_ >= pending_input_event_count_) {
+            pending_input_event_count_ = 0;
+            pending_input_event_index_ = 0;
+        }
+    }
+    return DI_OK;
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::SetDataFormat(LPCDIDATAFORMAT format) { return inner_->SetDataFormat(format); }
-HRESULT STDMETHODCALLTYPE DeviceProxy::SetEventNotification(HANDLE handle) { return inner_->SetEventNotification(handle); }
-HRESULT STDMETHODCALLTYPE DeviceProxy::SetCooperativeLevel(HWND window, DWORD flags) { return inner_->SetCooperativeLevel(window, flags); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::SetDataFormat(LPCDIDATAFORMAT format) {
+    if (!synthetic_) return inner_->SetDataFormat(format);
+    cross920::SyntheticFormat resolved{};
+    const HRESULT result = cross920::resolve_synthetic_format(format, resolved);
+    if (FAILED(result)) return result;
+    data_size_ = format->dwDataSize;
+    data_object_count_ = resolved.count;
+    neutral_pov_count_ = resolved.neutral_pov_count;
+    std::memcpy(neutral_pov_offsets_, resolved.neutral_pov_offsets.data(), neutral_pov_count_ * sizeof(DWORD));
+    have_buffered_input_state_ = false;
+    pending_input_event_count_ = 0;
+    pending_input_event_index_ = 0;
+    for (DWORD index = 0; index < data_object_count_; ++index) {
+        data_objects_[index] = resolved.objects[index];
+    }
+    append_proxy_logf("SetDataFormat accepted: size=%lu objects=%lu",
+                      static_cast<unsigned long>(data_size_),
+                      static_cast<unsigned long>(data_object_count_));
+    return DI_OK;
+}
+HRESULT STDMETHODCALLTYPE DeviceProxy::SetEventNotification(HANDLE handle) {
+    event_handle_ = handle;
+    return synthetic_ ? DI_OK : inner_->SetEventNotification(handle);
+}
+HRESULT STDMETHODCALLTYPE DeviceProxy::SetCooperativeLevel(HWND window, DWORD flags) {
+    return synthetic_ ? DI_OK : inner_->SetCooperativeLevel(window, flags);
+}
 HRESULT STDMETHODCALLTYPE DeviceProxy::GetObjectInfo(LPDIDEVICEOBJECTINSTANCEW instance, DWORD object, DWORD how) {
+    if (synthetic_) {
+        if (!instance) return DIERR_INVALIDPARAM;
+        DWORD wanted = object;
+        DWORD selector = how;
+        if (how == DIPH_BYOFFSET && data_object_count_) {
+            bool found = false;
+            for (DWORD index = 0; index < data_object_count_; ++index) {
+                const auto& format = data_objects_[index];
+                if (format.dwOfs != object) continue;
+                const DWORD type = DIDFT_GETTYPE(format.dwType);
+                DWORD id = DIDFT_GETINSTANCE(format.dwType);
+                if ((type & DIDFT_AXIS) && format.pguid) {
+                    if (is_guid_equal(*format.pguid, GUID_XAxis)) id = 0;
+                    else if (is_guid_equal(*format.pguid, GUID_ZAxis)) id = 1;
+                    else if (is_guid_equal(*format.pguid, GUID_RzAxis)) id = 2;
+                    else if (is_guid_equal(*format.pguid, GUID_Slider)) id = 3;
+                    else continue;
+                }
+                wanted = type | DIDFT_MAKEINSTANCE(id); selector = DIPH_BYID; found = true; break;
+            }
+            if (!found) return DIERR_OBJECTNOTFOUND;
+        }
+        if (ansi_view_) {
+            auto* ansi = reinterpret_cast<LPDIDEVICEOBJECTINSTANCEA>(instance);
+            if (!ansi || ansi->dwSize < sizeof(*ansi)) return DIERR_INVALIDPARAM;
+            struct Query { DWORD wanted; DWORD how; LPDIDEVICEOBJECTINSTANCEA output; bool found; } query{wanted, selector, ansi, false};
+            const auto callback = [](LPCDIDEVICEOBJECTINSTANCEA current, LPVOID ref) -> BOOL {
+                auto& q = *static_cast<Query*>(ref);
+                if ((q.how == DIPH_BYOFFSET && current->dwOfs == q.wanted) ||
+                    (q.how == DIPH_BYID && DIDFT_GETINSTANCE(current->dwType) == DIDFT_GETINSTANCE(q.wanted) &&
+                     (DIDFT_GETTYPE(current->dwType) & DIDFT_GETTYPE(q.wanted)))) {
+                    *q.output = *current; q.found = true; return DIENUM_STOP;
+                }
+                return DIENUM_CONTINUE;
+            };
+            EnumObjects(reinterpret_cast<LPDIENUMDEVICEOBJECTSCALLBACKW>(static_cast<LPDIENUMDEVICEOBJECTSCALLBACKA>(callback)), &query, DIDFT_ALL);
+            if (query.found && how == DIPH_BYOFFSET) ansi->dwOfs = object;
+            return query.found ? DI_OK : DIERR_OBJECTNOTFOUND;
+        }
+        if (!instance || instance->dwSize < sizeof(DIDEVICEOBJECTINSTANCEW)) return DIERR_INVALIDPARAM;
+        struct Query { DWORD wanted; DWORD how; LPDIDEVICEOBJECTINSTANCEW output; bool found; } query{wanted, selector, instance, false};
+        const auto callback = [](LPCDIDEVICEOBJECTINSTANCEW current, LPVOID ref) -> BOOL {
+            auto& q = *static_cast<Query*>(ref);
+            if ((q.how == DIPH_BYOFFSET && current->dwOfs == q.wanted) ||
+                (q.how == DIPH_BYID && DIDFT_GETINSTANCE(current->dwType) == DIDFT_GETINSTANCE(q.wanted) &&
+                 (DIDFT_GETTYPE(current->dwType) & DIDFT_GETTYPE(q.wanted)))) {
+                *q.output = *current; q.found = true; return DIENUM_STOP;
+            }
+            return DIENUM_CONTINUE;
+        };
+        EnumObjects(callback, &query, DIDFT_ALL);
+        if (query.found && how == DIPH_BYOFFSET) instance->dwOfs = object;
+        return query.found ? DI_OK : DIERR_OBJECTNOTFOUND;
+    }
     const HRESULT result = inner_->GetObjectInfo(instance, object, how);
     if (SUCCEEDED(result) && instance && (instance->dwType & DIDFT_AXIS) != 0) {
         instance->dwFlags |= DIDOI_FFACTUATOR;
@@ -1253,7 +1870,37 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::GetObjectInfo(LPDIDEVICEOBJECTINSTANCEW i
     return result;
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::GetDeviceInfo(LPDIDEVICEINSTANCEW instance) {
+    if (synthetic_) {
+        if (ansi_view_) {
+            auto* ansi = reinterpret_cast<LPDIDEVICEINSTANCEA>(instance);
+            if (!ansi || ansi->dwSize < sizeof(*ansi)) return DIERR_INVALIDPARAM;
+            std::memset(ansi, 0, sizeof(*ansi)); ansi->dwSize = sizeof(*ansi);
+            ansi->guidInstance = kSyntheticInstanceGuid; ansi->guidProduct = kSyntheticProductGuid;
+            ansi->guidFFDriver = CLSID_DirectInputDevice8; ansi->dwDevType = kSyntheticDrivingType;
+            lstrcpynA(ansi->tszInstanceName, "Cross920 Virtual G920", MAX_PATH);
+            lstrcpynA(ansi->tszProductName, "Logitech G920 Driving Force Racing Wheel", MAX_PATH);
+            return DI_OK;
+        }
+        if (!instance || instance->dwSize < sizeof(DIDEVICEINSTANCEW)) return DIERR_INVALIDPARAM;
+        std::memset(instance, 0, sizeof(*instance));
+        instance->dwSize = sizeof(*instance);
+        instance->guidInstance = kSyntheticInstanceGuid;
+        instance->guidProduct = kSyntheticProductGuid;
+        instance->guidFFDriver = CLSID_DirectInputDevice8;
+        instance->dwDevType = kSyntheticDrivingType;
+        lstrcpynW(instance->tszInstanceName, L"Cross920 Virtual G920", MAX_PATH);
+        lstrcpynW(instance->tszProductName, L"Logitech G920 Driving Force Racing Wheel", MAX_PATH);
+        return DI_OK;
+    }
     const HRESULT result = inner_->GetDeviceInfo(instance);
+    if (ansi_view_) {
+        auto* ansi = reinterpret_cast<LPDIDEVICEINSTANCEA>(instance);
+        if (SUCCEEDED(result) && ansi && ansi->dwSize >= sizeof(*ansi) && advertises_force_feedback_) {
+            ansi->guidFFDriver = CLSID_DirectInputDevice8;
+            ansi->dwDevType = kSyntheticDrivingType;
+        }
+        return result;
+    }
     if (SUCCEEDED(result) && instance && instance->dwSize >= sizeof(DIDEVICEINSTANCEW) && advertises_force_feedback_) {
         instance->guidFFDriver = CLSID_DirectInputDevice8;
         instance->dwDevType = kSyntheticDrivingType;
@@ -1261,8 +1908,12 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::GetDeviceInfo(LPDIDEVICEINSTANCEW instanc
     }
     return result;
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::RunControlPanel(HWND window, DWORD flags) { return inner_->RunControlPanel(window, flags); }
-HRESULT STDMETHODCALLTYPE DeviceProxy::Initialize(HINSTANCE instance, DWORD version, REFGUID guid) { return inner_->Initialize(instance, version, guid); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::RunControlPanel(HWND window, DWORD flags) {
+    return synthetic_ ? DI_OK : inner_->RunControlPanel(window, flags);
+}
+HRESULT STDMETHODCALLTYPE DeviceProxy::Initialize(HINSTANCE instance, DWORD version, REFGUID guid) {
+    return synthetic_ ? DI_OK : inner_->Initialize(instance, version, guid);
+}
 HRESULT STDMETHODCALLTYPE DeviceProxy::EnumEffects(LPDIENUMEFFECTSCALLBACKW callback, LPVOID ref, DWORD type) {
     if (!callback) {
         return DIERR_INVALIDPARAM;
@@ -1316,35 +1967,48 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::GetForceFeedbackState(LPDWORD out) {
     return DI_OK;
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::EnumCreatedEffectObjects(LPDIENUMCREATEDEFFECTOBJECTSCALLBACK callback, LPVOID ref, DWORD flags) {
+    if (synthetic_) {
+        if (!callback) return DIERR_INVALIDPARAM;
+        for (int i = 0; i < effect_count_; ++i) {
+            if (effects_[i] && callback(effects_[i], ref) == DIENUM_STOP) break;
+        }
+        return DI_OK;
+    }
     return inner_->EnumCreatedEffectObjects(callback, ref, flags);
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::Escape(LPDIEFFESCAPE escape) { return inner_->Escape(escape); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::Escape(LPDIEFFESCAPE escape) { return synthetic_ ? DIERR_UNSUPPORTED : inner_->Escape(escape); }
 HRESULT STDMETHODCALLTYPE DeviceProxy::Poll() {
-    const HRESULT result = inner_->Poll();
+    const HRESULT result = synthetic_ ? (acquired_ ? DI_OK : DIERR_NOTACQUIRED) : inner_->Poll();
     const ULONGLONG now = now_us();
     if (has_active_time_varying_effect() &&
         (last_periodic_rebuild_us_ == 0 || (now - last_periodic_rebuild_us_) >= kPeriodicUpdateIntervalUs)) {
         rebuild_and_send();
         last_periodic_rebuild_us_ = now;
     }
+    if (now - last_heartbeat_us_ >= kHeartbeatIntervalUs) {
+        g_bridge_client.send_heartbeat();
+        last_heartbeat_us_ = now;
+    }
     return result;
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::SendDeviceData(DWORD size, LPCDIDEVICEOBJECTDATA data, LPDWORD inout, DWORD flags) {
-    return inner_->SendDeviceData(size, data, inout, flags);
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->SendDeviceData(size, data, inout, flags);
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::EnumEffectsInFile(LPCWSTR file, LPDIENUMEFFECTSINFILECALLBACK callback, LPVOID ref, DWORD flags) {
-    return inner_->EnumEffectsInFile(file, callback, ref, flags);
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->EnumEffectsInFile(file, callback, ref, flags);
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::WriteEffectToFile(LPCWSTR file, DWORD entries, LPDIFILEEFFECT effects, DWORD flags) {
-    return inner_->WriteEffectToFile(file, entries, effects, flags);
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->WriteEffectToFile(file, entries, effects, flags);
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::BuildActionMap(LPDIACTIONFORMATW format, LPCWSTR user, DWORD flags) {
-    return inner_->BuildActionMap(format, user, flags);
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->BuildActionMap(format, user, flags);
 }
 HRESULT STDMETHODCALLTYPE DeviceProxy::SetActionMap(LPDIACTIONFORMATW format, LPCWSTR user, DWORD flags) {
-    return inner_->SetActionMap(format, user, flags);
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->SetActionMap(format, user, flags);
 }
-HRESULT STDMETHODCALLTYPE DeviceProxy::GetImageInfo(LPDIDEVICEIMAGEINFOHEADERW header) { return inner_->GetImageInfo(header); }
+HRESULT STDMETHODCALLTYPE DeviceProxy::GetImageInfo(LPDIDEVICEIMAGEINFOHEADERW header) {
+    return synthetic_ ? DIERR_UNSUPPORTED : inner_->GetImageInfo(header);
+}
 
 HRESULT STDMETHODCALLTYPE DeviceProxy::CreateEffect(
     REFGUID guid, LPCDIEFFECT effect, LPDIRECTINPUTEFFECT* out, LPUNKNOWN outer) {
@@ -1355,8 +2019,8 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateEffect(
 
     IDirectInputEffect* inner_effect = nullptr;
     append_proxy_logf("CreateEffect called effect=%s", effect_guid_name(guid));
-    HRESULT result = inner_->CreateEffect(guid, effect, &inner_effect, outer);
-    if (FAILED(result) || !inner_effect) {
+    HRESULT result = synthetic_ ? DI_OK : inner_->CreateEffect(guid, effect, &inner_effect, outer);
+    if (!synthetic_ && (FAILED(result) || !inner_effect)) {
         inner_effect = nullptr;
         result = DI_OK;
         append_proxy_log("CreateEffect using software fallback");
@@ -1378,7 +2042,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::CreateEffect(
 HRESULT STDMETHODCALLTYPE DeviceProxy::SendForceFeedbackCommand(DWORD command) {
     append_proxy_logf("SendForceFeedbackCommand command=0x%08lx",
                       static_cast<unsigned long>(command));
-    HRESULT result = inner_->SendForceFeedbackCommand(command);
+    HRESULT result = synthetic_ ? DI_OK : inner_->SendForceFeedbackCommand(command);
     if (FAILED(result)) {
         result = DI_OK;
     }
@@ -1396,7 +2060,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::SendForceFeedbackCommand(DWORD command) {
             g_bridge_client.send_stop_all();
             have_last_payload_ = false;
             last_sent_has_state_ = false;
-            last_payload_ = g923bridge::WheelStatePayload{};
+            last_payload_ = cross920::WheelStatePayload{};
             break;
         case DISFFC_PAUSE:
             ff_state_ |= DIGFFS_PAUSED;
@@ -1421,7 +2085,7 @@ HRESULT STDMETHODCALLTYPE DeviceProxy::SendForceFeedbackCommand(DWORD command) {
             g_bridge_client.send_stop_all();
             have_last_payload_ = false;
             last_sent_has_state_ = false;
-            last_payload_ = g923bridge::WheelStatePayload{};
+            last_payload_ = cross920::WheelStatePayload{};
             break;
         default:
             break;
@@ -1455,7 +2119,7 @@ bool DeviceProxy::has_active_time_varying_effect() const {
 
 void DeviceProxy::rebuild_and_send() {
     const ULONGLONG now = now_us();
-    g923bridge::WheelStatePayload payload{};
+    cross920::WheelStatePayload payload{};
 
     for (int i = 0; i < effect_count_; ++i) {
         if (effects_[i]) {
@@ -1474,7 +2138,7 @@ void DeviceProxy::rebuild_and_send() {
     }
 
     if ((ff_state_ & DIGFFS_PAUSED) != 0 || (ff_state_ & DIGFFS_ACTUATORSOFF) != 0) {
-        payload = g923bridge::WheelStatePayload{};
+        payload = cross920::WheelStatePayload{};
     }
 
     const bool has_state =
@@ -1487,12 +2151,6 @@ void DeviceProxy::rebuild_and_send() {
         const bool payload_changed =
             !have_last_payload_ || std::memcmp(&payload, &last_payload_, sizeof(payload)) != 0;
         if (payload_changed) {
-            append_proxy_logf(
-                "rebuild_and_send spring=%u damper=%u constant=%u constant_mag=%d",
-                static_cast<unsigned>(payload.custom_spring_enabled),
-                static_cast<unsigned>(payload.damper_enabled),
-                static_cast<unsigned>(payload.constant_force_enabled),
-                static_cast<int>(payload.constant_force_magnitude));
             g_bridge_client.send_state(payload);
             last_payload_ = payload;
             have_last_payload_ = true;
@@ -1505,7 +2163,7 @@ void DeviceProxy::rebuild_and_send() {
             append_proxy_log("rebuild_and_send stop_all");
             g_bridge_client.send_stop_all();
             last_sent_has_state_ = false;
-            last_payload_ = g923bridge::WheelStatePayload{};
+            last_payload_ = cross920::WheelStatePayload{};
         }
     }
 }
@@ -1513,7 +2171,6 @@ void DeviceProxy::rebuild_and_send() {
 }  // namespace
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_this_module = instance;
         g_bridge_client.initialize();
@@ -1523,7 +2180,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved
     } else if (reason == DLL_PROCESS_DETACH) {
         append_proxy_log("proxy detaching");
         g_bridge_client.send_stop_all();
-        g_bridge_client.shutdown();
+        g_bridge_client.shutdown(reserved != nullptr);
         InterlockedExchange(&g_bridge_announced, 0);
         g_this_module = nullptr;
     }
@@ -1550,6 +2207,12 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(
     if (is_guid_equal(riid, IID_IDirectInput8W)) {
         append_proxy_log("wrapping IDirectInput8W");
         *out = static_cast<IDirectInput8W*>(new DirectInputProxy(reinterpret_cast<IDirectInput8W*>(raw)));
+        return result;
+    }
+
+    if (is_guid_equal(riid, IID_IDirectInput8A)) {
+        append_proxy_log("wrapping IDirectInput8A");
+        *out = static_cast<IDirectInput8A*>(new DirectInputProxyA(reinterpret_cast<IDirectInput8A*>(raw)));
         return result;
     }
 

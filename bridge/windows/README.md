@@ -17,7 +17,7 @@ cmake -S . -B build-windows \
   -DBUILD_WINDOWS_PROXY=ON \
   -DCMAKE_TOOLCHAIN_FILE=bridge/windows/toolchains/x86_64-w64-mingw32.cmake
 
-cmake --build build-windows --target g923mac_dinput8
+cmake --build build-windows --target cross920_dinput8
 ```
 
 The output DLL is renamed to `dinput8.dll`.
@@ -25,5 +25,7 @@ The output DLL is renamed to `dinput8.dll`.
 ## Usage with CrossOver / Wine
 
 1. Copy the built `dinput8.dll` next to the game executable inside the bottle.
-2. Run the native macOS `G923Mac.app`.
-3. Start the game through CrossOver/Wine so the DLL can connect to the local bridge on `127.0.0.1:18423`.
+2. Run the native macOS `Cross920.app`.
+3. Start the game through CrossOver/Wine so the DLL can connect to the authenticated local bridge on `127.0.0.1:28420`.
+
+For normal use, prefer the installer inside `Cross920.app`; it creates backups and applies the scoped Wine settings automatically.

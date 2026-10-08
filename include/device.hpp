@@ -19,6 +19,8 @@ public:
     
     std::vector<HidDevice> list_all_devices();
     std::vector<HidDevice> find_known_wheels();
+    HidDevice find_hidpp_device();
+    HidDevice find_input_device();
     
     bool is_initialized() const noexcept { return hid_manager_ != nullptr; }
     
@@ -29,30 +31,7 @@ private:
     void cleanup_hid_manager();
     
     static device_id_t get_device_property_number(hid_device_t* device, CFStringRef property);
+    static bool has_hidpp_long_report_collection(hid_device_t* device);
     static CFStringRef get_device_property_string(hid_device_t* device, CFStringRef property);
     static void copy_devices_to_array(const void* value, void* context);
-};
-
-class HidDeviceInterface {
-public:
-    explicit HidDeviceInterface(const HidDevice& device);
-    ~HidDeviceInterface();
-    
-    HidDeviceInterface(const HidDeviceInterface&) = delete;
-    HidDeviceInterface& operator=(const HidDeviceInterface&) = delete;
-    HidDeviceInterface(HidDeviceInterface&&) = delete;
-    HidDeviceInterface& operator=(HidDeviceInterface&&) = delete;
-    
-    bool open();
-    bool close();
-    bool send_command(const Command& command);
-    
-    bool is_open() const noexcept { return is_open_; }
-    const HidDevice& device() const noexcept { return device_; }
-    
-private:
-    HidDevice device_;
-    bool is_open_;
-    
-    bool validate_device() const;
 };

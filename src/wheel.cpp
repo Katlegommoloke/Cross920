@@ -1,200 +1,112 @@
 #include "wheel.hpp"
-#include "command.hpp"
-#include "constants.hpp"
 #include "utilities.hpp"
-#include <unistd.h>
+#include <algorithm>
 
 WheelController::WheelController(const HidDevice& device)
-    : device_(device), device_interface_(std::make_unique<HidDeviceInterface>(device)),
-        is_initialized_(false), is_calibrated_(false) {
-    
-    if (!validate_device()) {
-        Logger::error("Invalid device provided to WheelController");
-        return;
-    }
-    
-    Logger::info("Created WheelController for device " + utils::format_device_id(device_.device_id));
-}
+    : device_(device), hidpp_(std::make_unique<G920Hidpp>(device)) {}
 
 WheelController::~WheelController() {
-    if (is_initialized_) {
-        Logger::info("Cleaning up WheelController for device " + utils::format_device_id(device_.device_id));
-        
-        // Reset wheel state before closing
-        if (device_interface_ && device_interface_->is_open()) {
-            stop_forces();
-            disable_autocenter();
-            set_led_pattern(LED_PATTERN_OFF);
-            
-            // Give the device time to process final commands
-            usleep(100 * 1000);  // 100ms delay
-            
-            // Close the device
-            device_interface_->close();
-        }
-        
-        Logger::info("WheelController destroyed for device " + utils::format_device_id(device_.device_id));
-    }
+    if (hidpp_) hidpp_->stop_all();
 }
 
 bool WheelController::initialize() {
-    if (is_initialized_) {
-        return true;
-    }
-    
-    if (!validate_device()) {
-        return false;
-    }
-    
-    Logger::info("Initializing wheel controller for device " + utils::format_device_id(device_.device_id));
-    
-    // Open the device and keep it open for the lifetime of the controller
-    if (!device_interface_->open()) {
-        Logger::error("Failed to open device during initialization");
-        return false;
-    }
-    
-    if (!set_led_pattern(LED_PATTERN_OFF)) {
-        Logger::warning("Failed to reset LED pattern during initialization");
-    }
-    
-    is_initialized_ = true;
-    Logger::info("Wheel controller initialized successfully");
-    return true;
+    if (initialized_) return true;
+    if (!device_.is_hidpp_long_collection()) return false;
+    initialized_ = hidpp_->initialize();
+    if (initialized_) Logger::info("Logitech G920 HID++ force feedback is ready");
+    return initialized_;
 }
 
 bool WheelController::calibrate() {
-    if (!is_initialized_) {
-        Logger::error("Cannot calibrate: wheel not initialized");
-        return false;
-    }
-    
-    if (is_calibrated_) {
-        return true;
-    }
-    
-    Logger::info("Starting wheel calibration sequence");
-    
-    if (!perform_calibration_sequence()) {
-        Logger::error("Calibration sequence failed");
-        return false;
-    }
-    
-    is_calibrated_ = true;
-    Logger::info("Wheel calibration completed successfully");
-    return true;
+    return initialized_;
 }
 
-bool WheelController::perform_calibration_sequence() {
-    Logger::debug("Starting LED sweep");
-    if (!set_led_pattern(LED_PATTERN_OFF)) return false;
-    
-    // Forward sweep
-    for (int i = 0; i < 32; ++i) {
-        usleep(30 * 1000);  // 30ms delay
-        if (!set_led_pattern(static_cast<std::uint8_t>(i))) {
-            Logger::warning("LED pattern failed during forward sweep");
-        }
-    }
-    
-    // Backward sweep
-    for (int i = 31; i >= 0; --i) {
-        usleep(30 * 1000);  // 30ms delay
-        if (!set_led_pattern(static_cast<std::uint8_t>(i))) {
-            Logger::warning("LED pattern failed during backward sweep");
-        }
-    }
-    
-    Logger::debug("Testing force feedback");
-    
-    if (!disable_autocenter()) return false;
-    if (!set_constant_force(120)) return false;
-    
-    usleep(500 * 1000);  // 500ms
-    
-    if (!stop_forces()) return false;
-    if (!set_autocenter_spring(2, 2, 48)) return false;
-    if (!enable_autocenter()) return false;
-    
-    usleep(500 * 1000);  // 500ms
-    
-    return true;
+std::int16_t WheelController::nibble_coefficient(std::uint8_t value) {
+    return static_cast<std::int16_t>((std::min<unsigned>(15, value) * 32767U) / 15U);
+}
+
+std::uint16_t WheelController::byte_saturation(std::uint8_t value) {
+    return static_cast<std::uint16_t>((static_cast<unsigned>(value) * 32767U) / 255U);
 }
 
 bool WheelController::enable_autocenter() {
-    Command command = CommandBuilder::create_enable_autocenter();
-    return send_command(command);
+    autocenter_enabled_ = true;
+    return hidpp_->set_autocenter(autocenter_magnitude_);
 }
 
 bool WheelController::disable_autocenter() {
-    Command command = CommandBuilder::create_disable_autocenter();
-    return send_command(command);
+    autocenter_enabled_ = false;
+    return hidpp_->set_autocenter(0);
 }
 
 bool WheelController::set_autocenter_spring(std::uint8_t k1, std::uint8_t k2, std::uint8_t clip) {
-    Command command = CommandBuilder::create_autocenter_spring(k1, k2, clip);
-    return send_command(command);
+    (void)k1;
+    (void)k2;
+    autocenter_magnitude_ = byte_saturation(clip);
+    return !autocenter_enabled_ || hidpp_->set_autocenter(autocenter_magnitude_);
 }
 
-bool WheelController::set_custom_spring(std::uint8_t d1, std::uint8_t d2, std::uint8_t k1, std::uint8_t k2,
-                                        std::uint8_t s1, std::uint8_t s2, std::uint8_t clip) {
-    Command command = CommandBuilder::create_custom_spring(d1, d2, k1, k2, s1, s2, clip);
-    return send_command(command);
+bool WheelController::set_custom_spring(std::uint8_t d1, std::uint8_t d2, std::uint8_t k1,
+                                        std::uint8_t k2, std::uint8_t s1, std::uint8_t s2,
+                                        std::uint8_t clip) {
+    const auto deadband = static_cast<std::uint16_t>(
+        (static_cast<unsigned>(std::max(d1, d2)) * 32767U) / 15U);
+    const auto clip_saturation = byte_saturation(clip);
+    const auto left_saturation = std::min<std::uint16_t>(
+        clip_saturation, static_cast<std::uint16_t>((std::min<unsigned>(15, s1) * 32767U) / 15U));
+    const auto right_saturation = std::min<std::uint16_t>(
+        clip_saturation, static_cast<std::uint16_t>((std::min<unsigned>(15, s2) * 32767U) / 15U));
+    return hidpp_->set_spring(nibble_coefficient(k1), nibble_coefficient(k2),
+                              left_saturation, right_saturation, deadband);
 }
 
 bool WheelController::set_constant_force(std::uint8_t force_level) {
-    Command command = CommandBuilder::create_constant_force(force_level);
-    return send_command(command);
+    const int centered = static_cast<int>(force_level) - 128;
+    const auto directinput_force = static_cast<std::int16_t>(
+        std::clamp((centered * 10000) / 127, -10000, 10000));
+    return hidpp_->set_constant_force(directinput_force);
 }
 
-bool WheelController::set_damper(std::uint8_t k1, std::uint8_t k2, std::uint8_t s1, std::uint8_t s2) {
-    Command command = CommandBuilder::create_damper(k1, k2, s1, s2);
-    return send_command(command);
+bool WheelController::set_damper(std::uint8_t k1, std::uint8_t k2,
+                                 std::uint8_t s1, std::uint8_t s2) {
+    const auto left_coefficient = static_cast<std::int16_t>(byte_saturation(k1));
+    const auto right_coefficient = static_cast<std::int16_t>(byte_saturation(k2));
+    return hidpp_->set_damper(left_coefficient, right_coefficient,
+                              byte_saturation(s1), byte_saturation(s2));
 }
 
-bool WheelController::set_trapezoid(std::uint8_t l1, std::uint8_t l2, std::uint8_t t1, std::uint8_t t2,
+bool WheelController::set_trapezoid(std::uint8_t l1, std::uint8_t l2,
+                                    std::uint8_t t1, std::uint8_t t2,
                                     std::uint8_t t3, std::uint8_t s) {
-    Command command = CommandBuilder::create_trapezoid(l1, l2, t1, t2, t3, s);
-    return send_command(command);
+    (void)l2;
+    (void)t1;
+    (void)t2;
+    (void)t3;
+    (void)s;
+    return set_constant_force(l1);
 }
 
 bool WheelController::stop_forces() {
-    Command command = CommandBuilder::create_stop_forces();
-    return send_command(command);
+    return !initialized_ || hidpp_->stop_all();
+}
+
+bool WheelController::refresh_active_forces() {
+    return initialized_ && hidpp_->refresh_active_effects();
 }
 
 bool WheelController::set_led_pattern(std::uint8_t pattern) {
-    Command command = CommandBuilder::create_led_pattern(pattern);
-    return send_command(command);
-}
-
-bool WheelController::send_command(const Command& command) {
-    if (!device_interface_->is_open()) {
-        Logger::error("Device not open for command");
-        return false;
-    }
-    
-    bool success = device_interface_->send_command(command);
-    
-    if (success) {
-        Logger::debug("Command sent successfully");
-    } else {
-        Logger::error("Failed to send command");
-    }
-    
-    return success;
-}
-
-bool WheelController::validate_device() const {
-    if (!device_.is_valid()) {
-        Logger::error("Invalid HID device");
-        return false;
-    }
-    
-    if (!device_.is_g923()) {
-        Logger::error("Device is not a G923 wheel: " + utils::format_device_id(device_.device_id));
-        return false;
-    }
-    
+    (void)pattern;
     return true;
+}
+
+bool WheelController::set_gain_percent(std::uint8_t percent) {
+    return initialized_ && hidpp_->set_gain_percent(percent);
+}
+
+bool WheelController::set_aperture(std::uint16_t degrees) {
+    return initialized_ && hidpp_->set_aperture(degrees);
+}
+
+bool WheelController::safe_test() {
+    return initialized_ && hidpp_->safe_test();
 }

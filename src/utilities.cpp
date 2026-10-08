@@ -2,6 +2,13 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <deque>
+#include <mutex>
+
+namespace {
+std::mutex log_mutex;
+std::deque<std::string> recent_logs;
+}
 
 bool Logger::enabled_ = true;
     
@@ -31,28 +38,40 @@ void Logger::log(LogLevel level, const std::string& message) {
     
     switch (level) {
         case LogLevel::Debug:
-            prefix = "g923mac::debug";
+            prefix = "cross920::debug";
             color_code = 37; // White
             break;
         case LogLevel::Info:
-            prefix = "g923mac::info";
+            prefix = "cross920::info";
             color_code = 32; // Green
             break;
         case LogLevel::Warning:
-            prefix = "g923mac::warning";
+            prefix = "cross920::warning";
             color_code = 33; // Yellow
             break;
         case LogLevel::Error:
-            prefix = "g923mac::error";
+            prefix = "cross920::error";
             color_code = 31; // Red
             break;
+    }
+    {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        recent_logs.push_back(prefix + ": " + message);
+        while (recent_logs.size() > 200) recent_logs.pop_front();
     }
     
     print_with_color(prefix, message, color_code);
 }
 
+std::string Logger::recent_text() {
+    std::lock_guard<std::mutex> lock(log_mutex);
+    std::string result;
+    for (const auto& line : recent_logs) result += line + "\n";
+    return result.empty() ? "No log entries yet.\n" : result;
+}
+
 void Logger::print_with_color(const std::string& prefix, const std::string& message, int color_code) {
-    printf("\\033[1;%dm=== %s \\033[0m: %s\\n", color_code, prefix.c_str(), message.c_str());
+    printf("\033[1;%dm=== %s \033[0m: %s\n", color_code, prefix.c_str(), message.c_str());
 }
 
 bool ErrorHandler::check_io_result(const std::string& operation, IOReturn result) {

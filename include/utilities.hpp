@@ -23,6 +23,7 @@ public:
     
     static void log(LogLevel level, const std::string& message);
     static void set_enabled(bool enabled) { enabled_ = enabled; }
+    static std::string recent_text();
     
 private:
     static bool enabled_;
